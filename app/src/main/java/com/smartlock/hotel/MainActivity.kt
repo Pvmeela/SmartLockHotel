@@ -1,4 +1,3 @@
-
 package com.smartlock.hotel
 
 import android.Manifest
@@ -34,6 +33,14 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import com.smartlock.hotel.bluetooth.BluetoothManager
 import com.smartlock.hotel.data.repository.AuthRepository
+import com.smartlock.hotel.data.repository.SecureStorage
+import com.smartlock.hotel.data.model.Usuario
+import com.smartlock.hotel.data.model.RolUsuario
+import com.smartlock.hotel.data.model.EstadoLogin
+import com.smartlock.hotel.ui.screens.AdminScreen
+import com.smartlock.hotel.ui.screens.CambiarPasswordScreen
+import com.smartlock.hotel.ui.screens.RecuperarPasswordScreen
+import androidx.compose.ui.text.input.VisualTransformation
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.Dispatchers
@@ -71,7 +78,7 @@ class MainActivity : ComponentActivity() {
                     surface = Color.White
                 )
             ) {
-                SmartLockApp(bluetooth)
+                SmartLockRoot(bluetooth)
             }
         }
     }
@@ -82,9 +89,115 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+@Composable
+private fun SmartLockRoot(bluetooth: BluetoothManager) {
+    val context = LocalContext.current.applicationContext
+    var auth by remember { mutableStateOf<AuthRepository?>(null) }
+    var errorInicio by remember { mutableStateOf(false) }
+    var reintento by remember { mutableIntStateOf(0) }
+    var usuario by remember { mutableStateOf<Usuario?>(null) }
+    var recuperar by remember { mutableStateOf(false) }
+    var cambiarPassword by remember { mutableStateOf(false) }
+
+    LaunchedEffect(reintento) {
+        errorInicio = false
+        try {
+            auth = withContext(Dispatchers.IO) {
+                AuthRepository(context)
+            }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            errorInicio = true
+        }
+    }
+
+    val repository = auth
+    if (repository == null) {
+        Column(
+            modifier = Modifier.fillMaxSize()
+                .background(Background)
+                .safeDrawingPadding()
+                .padding(24.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center
+        ) {
+            if (errorInicio) {
+                Text("No se pudo iniciar el almacenamiento seguro.", color = Red)
+                Spacer(Modifier.height(16.dp))
+                Button(onClick = { reintento++ }) { Text("Reintentar") }
+            } else {
+                CircularProgressIndicator(color = Navy)
+                Spacer(Modifier.height(16.dp))
+                Text("Preparando acceso seguro...", color = Navy)
+            }
+        }
+        return
+    }
+
+    val cerrarSesion: () -> Unit = {
+        bluetooth.desconectar()
+        repository.cerrarSesion()
+        usuario = null
+        recuperar = false
+        cambiarPassword = false
+    }
+
+    val actual = usuario
+    when {
+        actual == null && recuperar -> RecuperarPasswordScreen(
+            auth = repository,
+            onVolver = { recuperar = false }
+        )
+
+        actual == null -> LoginScreen(
+            auth = repository,
+            onLogin = { autenticado ->
+                usuario = autenticado
+                recuperar = false
+                cambiarPassword = autenticado.debeCambiarPassword
+            },
+            onRecover = { recuperar = true }
+        )
+
+        actual.debeCambiarPassword || cambiarPassword -> CambiarPasswordScreen(
+            auth = repository,
+            usuario = actual,
+            onPasswordChanged = { actualizado ->
+                usuario = actualizado
+                cambiarPassword = false
+            },
+            onLogout = cerrarSesion
+        )
+
+        actual.rol == RolUsuario.ADMINISTRADOR -> AdminScreen(
+            auth = repository,
+            administrador = actual,
+            onLogout = cerrarSesion
+        )
+
+        actual.rol == RolUsuario.HUESPED -> key(actual.id) {
+            SmartLockApp(
+                bluetooth = bluetooth,
+                usuario = actual,
+                onLogout = cerrarSesion,
+                onChangePassword = {
+                    bluetooth.desconectar()
+                    cambiarPassword = true
+                }
+            )
+        }
+    }
+}
+
 @SuppressLint("MissingPermission")
 @Composable
-fun SmartLockApp(bluetooth: BluetoothManager) {
+fun SmartLockApp(
+    bluetooth: BluetoothManager,
+    usuario: Usuario,
+    onLogout: () -> Unit,
+    onChangePassword: () -> Unit
+) {
 
     val context = LocalContext.current
 
@@ -92,7 +205,6 @@ fun SmartLockApp(bluetooth: BluetoothManager) {
         context.getSharedPreferences("smartlock_history", 0)
     }
 
-    var loggedIn by remember { mutableStateOf(false) }
     var screen by remember { mutableStateOf("Inicio") }
     var unlocked by remember { mutableStateOf(false) }
     var remaining by remember { mutableIntStateOf(0) }
@@ -116,13 +228,25 @@ fun SmartLockApp(bluetooth: BluetoothManager) {
         mutableStateOf<List<BluetoothDevice>>(emptyList())
     }
 
-    var history by remember {
-        mutableStateOf(
-            preferences.getString("events", "")
-                .orEmpty()
-                .split("\n")
-                .filter { it.isNotBlank() }
-        )
+    // Migración única del historial anterior a almacenamiento cifrado.
+    val secureStorage = remember { SecureStorage(context) }
+    val historyKey = "historial_${usuario.id}"
+    val cargaHistorial = remember(usuario.id) {
+        runCatching {
+            val existente = secureStorage.obtener(historyKey)
+            val datos = existente ?: preferences.getString("events", "").orEmpty()
+            if (existente == null) {
+                secureStorage.guardar(historyKey, datos)
+            }
+            if (preferences.contains("events")) {
+                check(preferences.edit().remove("events").commit())
+            }
+            datos.split("\n").filter { it.isNotBlank() }.take(500)
+        }
+    }
+
+    var history by remember(usuario.id) {
+        mutableStateOf(cargaHistorial.getOrDefault(emptyList<String>()))
     }
 
     fun addEvent(message: String) {
@@ -132,11 +256,19 @@ fun SmartLockApp(bluetooth: BluetoothManager) {
             Locale.getDefault()
         ).format(Date())
 
-        history = (listOf("$time | $message") + history).take(500)
+        if (cargaHistorial.isFailure) {
+            aviso = "No fue posible leer el historial protegido."
+            return
+        }
 
-        preferences.edit()
-            .putString("events", history.joinToString("\n"))
-            .apply()
+        val actualizado = (listOf("$time | $message") + history).take(500)
+
+        try {
+            secureStorage.guardar(historyKey, actualizado.joinToString("\n"))
+            history = actualizado
+        } catch (e: Exception) {
+            aviso = "No fue posible guardar el historial protegido."
+        }
     }
 
     fun enviarComando(comando: String) {
@@ -240,12 +372,16 @@ fun SmartLockApp(bluetooth: BluetoothManager) {
         }
     }
 
+    LaunchedEffect(Unit) {
+        addEvent("Inicio de sesión")
+    }
+
     // Recepción permanente de mensajes enviados por Arduino.
     LaunchedEffect(Unit) {
 
         bluetooth.mensaje.collect { mensaje ->
 
-            if (mensaje.isNotBlank() && loggedIn) {
+            if (mensaje.isNotBlank()) {
 
                 ultimoMensaje = mensaje.trim()
 
@@ -333,9 +469,9 @@ fun SmartLockApp(bluetooth: BluetoothManager) {
     }
 
     // Consultar estado al establecer una conexión.
-    LaunchedEffect(estado, loggedIn) {
+    LaunchedEffect(estado) {
 
-        if (connected && loggedIn) {
+        if (connected) {
 
             addEvent("Conexión Bluetooth establecida")
 
@@ -403,27 +539,6 @@ fun SmartLockApp(bluetooth: BluetoothManager) {
                 }
             }
         }
-    }
-
-    if (!loggedIn) {
-
-        LoginScreen(
-
-            onLogin = {
-
-                loggedIn = true
-                screen = "Inicio"
-
-                addEvent("Inicio de sesión")
-            },
-
-            onDenied = {
-
-                addEvent("Inicio de sesión denegado")
-            }
-        )
-
-        return
     }
 
     if (mostrarDispositivos) {
@@ -663,6 +778,11 @@ fun SmartLockApp(bluetooth: BluetoothManager) {
                 "Historial" -> HistoryScreen(history)
 
                 "Perfil" -> ProfileScreen(
+                    usuario = usuario,
+                    onChangePassword = {
+                        addEvent("Solicitud de cambio de contraseña")
+                        onChangePassword()
+                    },
 
                     onLogout = {
 
@@ -670,7 +790,6 @@ fun SmartLockApp(bluetooth: BluetoothManager) {
 
                         unlocked = false
                         remaining = 0
-                        loggedIn = false
                         aviso = ""
                         ultimoMensaje = ""
                         estadoPuerta = "Desconocido"
@@ -678,6 +797,7 @@ fun SmartLockApp(bluetooth: BluetoothManager) {
                         esperandoPong = false
 
                         addEvent("Cierre de sesión")
+                        onLogout()
                     }
                 )
             }
@@ -687,186 +807,159 @@ fun SmartLockApp(bluetooth: BluetoothManager) {
 
 @Composable
 fun LoginScreen(
-    onLogin: () -> Unit,
-    onDenied: () -> Unit
+    auth: AuthRepository,
+    onLogin: (Usuario) -> Unit,
+    onRecover: () -> Unit
 ) {
-
-    val auth = remember { AuthRepository() }
-
     val scope = rememberCoroutineScope()
-
     var email by remember { mutableStateOf("") }
-
     var password by remember { mutableStateOf("") }
-
-    var error by remember { mutableStateOf(false) }
-
+    var mostrarPassword by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf("") }
     var cargando by remember { mutableStateOf(false) }
 
     Column(
-
-        modifier = Modifier
-            .fillMaxSize()
+        modifier = Modifier.fillMaxSize()
             .background(Background)
             .safeDrawingPadding()
             .imePadding()
             .verticalScroll(rememberScrollState())
             .padding(32.dp),
-
         horizontalAlignment = Alignment.CenterHorizontally,
-
         verticalArrangement = Arrangement.Center
-
     ) {
-
-        Icon(
-            Icons.Default.Lock,
-            contentDescription = null,
-            tint = Navy,
-            modifier = Modifier.size(80.dp)
-        )
-
+        Surface(
+            shape = RoundedCornerShape(24.dp),
+            color = Navy,
+            modifier = Modifier.size(100.dp)
+        ) {
+            androidx.compose.foundation.Image(
+                painter = androidx.compose.ui.res.painterResource(
+                    R.drawable.smartlock_logo
+                ),
+                contentDescription = "Logo SmartLock Hotel",
+                modifier = Modifier.fillMaxSize()
+            )
+        }
         Spacer(Modifier.height(20.dp))
-
-        Text(
-            "SmartLock Hotel",
-            fontSize = 30.sp,
-            fontWeight = FontWeight.Bold,
-            color = Navy
-        )
-
-        Text(
-            "Tu habitación, tu llave digital.",
-            color = Muted,
-            textAlign = TextAlign.Center
-        )
-
+        Text("SmartLock Hotel", fontSize = 30.sp,
+            fontWeight = FontWeight.Bold, color = Navy)
+        Text("Tu habitación, tu llave digital.",
+            color = Muted, textAlign = TextAlign.Center)
         Spacer(Modifier.height(32.dp))
 
         OutlinedTextField(
-
             value = email,
-
-            onValueChange = {
-
-                email = it
-                error = false
-            },
-
-            label = {
-                Text("Correo electrónico")
-            },
-
-            leadingIcon = {
-                Icon(Icons.Default.Email, null)
-            },
-
+            onValueChange = { email = it; error = "" },
+            label = { Text("Correo electrónico") },
+            leadingIcon = { Icon(Icons.Default.Email, null) },
             singleLine = true,
-
             enabled = !cargando,
-
             modifier = Modifier.fillMaxWidth()
         )
-
         Spacer(Modifier.height(12.dp))
 
         OutlinedTextField(
-
             value = password,
-
-            onValueChange = {
-
-                password = it
-                error = false
+            onValueChange = { password = it; error = "" },
+            label = { Text("Contraseña") },
+            leadingIcon = { Icon(Icons.Default.Lock, null) },
+            trailingIcon = {
+                IconButton(onClick = { mostrarPassword = !mostrarPassword }) {
+                    Icon(
+                        if (mostrarPassword) Icons.Default.VisibilityOff
+                        else Icons.Default.Visibility,
+                        contentDescription = if (mostrarPassword)
+                            "Ocultar contraseña" else "Mostrar contraseña"
+                    )
+                }
             },
-
-            label = {
-                Text("Contraseña")
-            },
-
-            leadingIcon = {
-                Icon(Icons.Default.Lock, null)
-            },
-
-            visualTransformation =
-                PasswordVisualTransformation(),
-
+            visualTransformation = if (mostrarPassword)
+                VisualTransformation.None else PasswordVisualTransformation(),
             singleLine = true,
-
             enabled = !cargando,
-
+            isError = error.isNotBlank(),
             modifier = Modifier.fillMaxWidth()
         )
 
-        if (error) {
-
-            Text(
-                "Credenciales incorrectas",
-                color = Red,
-                modifier = Modifier.padding(top = 12.dp)
-            )
+        if (error.isNotBlank()) {
+            Spacer(Modifier.height(12.dp))
+            Card(
+                colors = CardDefaults.cardColors(containerColor = Color(0xFFFEE2E2)),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(error, color = Red, modifier = Modifier.padding(14.dp))
+            }
         }
 
         Spacer(Modifier.height(24.dp))
-
         Button(
-
             onClick = {
-
-                cargando = true
-
-                val correo = email
-                val clave = password
-
-                scope.launch {
-
-                    val valido = withContext(
-                        Dispatchers.Default
-                    ) {
-
-                        auth.login(correo, clave)
-                    }
-
-                    cargando = false
-
-                    if (valido) {
-
-                        password = ""
-
-                        onLogin()
-
-                    } else {
-
-                        error = true
-
-                        onDenied()
+                if (email.isBlank() || password.isBlank()) {
+                    error = "Completa el correo electrónico y la contraseña."
+                } else {
+                    val correo = email.trim()
+                    val clave = password
+                    cargando = true
+                    error = ""
+                    scope.launch {
+                        try {
+                            val resultado = withContext(Dispatchers.IO) {
+                                auth.login(correo, clave)
+                            }
+                            cargando = false
+                            password = ""
+                            mostrarPassword = false
+                            when (resultado.estado) {
+                                EstadoLogin.EXITOSO -> {
+                                    val autenticado = resultado.usuario
+                                    if (autenticado != null) onLogin(autenticado)
+                                    else error = "No fue posible iniciar sesión."
+                                }
+                                EstadoLogin.CREDENCIALES_INCORRECTAS -> {
+                                    error = if (resultado.intentosRestantes in 1..2)
+                                        "Credenciales incorrectas. Intentos restantes: ${resultado.intentosRestantes}."
+                                    else "Credenciales incorrectas."
+                                }
+                                EstadoLogin.CUENTA_BLOQUEADA -> {
+                                    error = "Cuenta bloqueada. Contacta al administrador para habilitarla."
+                                }
+                                EstadoLogin.CAMPOS_VACIOS -> {
+                                    error = "Completa todos los campos."
+                                }
+                                EstadoLogin.ERROR_INTERNO -> {
+                                    error = "No fue posible verificar las credenciales."
+                                }
+                            }
+                        } catch (e: kotlinx.coroutines.CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            cargando = false
+                            password = ""
+                            error = "No fue posible iniciar sesión."
+                        }
                     }
                 }
             },
-
             enabled = !cargando,
-
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(54.dp)
-
+            modifier = Modifier.fillMaxWidth().height(54.dp)
         ) {
+            if (cargando) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(20.dp), color = Color.White,
+                    strokeWidth = 2.dp
+                )
+                Spacer(Modifier.width(10.dp))
+            }
+            Text(if (cargando) "Verificando..." else "Iniciar sesión")
+        }
 
-            Text(
-                if (cargando)
-                    "Verificando..."
-                else
-                    "Iniciar sesión"
-            )
+        TextButton(onClick = onRecover, enabled = !cargando) {
+            Text("¿Olvidaste tu contraseña?", color = Navy)
         }
 
         Spacer(Modifier.height(24.dp))
-
-        Text(
-            "Prototipo académico - Versión 1.0",
-            color = Muted,
-            fontSize = 12.sp
-        )
+        Text("Prototipo académico - Versión 1.0", color = Muted, fontSize = 12.sp)
     }
 }
 
@@ -1431,7 +1524,11 @@ fun HistoryScreen(history: List<String>) {
 }
 
 @Composable
-fun ProfileScreen(onLogout: () -> Unit) {
+fun ProfileScreen(
+    usuario: Usuario,
+    onChangePassword: () -> Unit,
+    onLogout: () -> Unit
+) {
 
     Text(
         "Mi perfil",
@@ -1468,14 +1565,14 @@ fun ProfileScreen(onLogout: () -> Unit) {
             )
 
             Text(
-                "Huésped",
+                usuario.nombre,
                 fontSize = 24.sp,
                 fontWeight = FontWeight.Bold,
                 color = Navy
             )
 
             Text(
-                "huesped@smartlock.cl",
+                usuario.correo,
                 color = Muted
             )
 
@@ -1485,12 +1582,21 @@ fun ProfileScreen(onLogout: () -> Unit) {
 
             Spacer(Modifier.height(20.dp))
 
-            Text("Habitación asignada: 101")
+            Text("Habitación asignada: ${usuario.habitacion}")
 
             Text("Rol: Huésped")
 
             Text("Reserva: Activa")
         }
+    }
+
+    OutlinedButton(
+        onClick = onChangePassword,
+        modifier = Modifier.fillMaxWidth().height(54.dp)
+    ) {
+        Icon(Icons.Default.LockReset, contentDescription = null)
+        Spacer(Modifier.width(10.dp))
+        Text("Cambiar contraseña")
     }
 
     OutlinedButton(
